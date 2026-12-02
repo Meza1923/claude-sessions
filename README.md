@@ -1,27 +1,30 @@
-# claude-toolkit
+# claude-sessions
 
-My personal Claude Code skills and helper commands, shared across machines.
+Find Claude Code sessions in any folder, and move them between folders.
 
-## Install on a machine
+`claude --resume` only lists sessions started in the folder you're in.
+`claude-sessions` searches all of them and can move one so it resumes from
+another folder.
+
+## Install
 
 ```bash
-git clone <this-repo-url> ~/claude-toolkit
-~/claude-toolkit/install.sh
+git clone https://github.com/Meza1923/claude-sessions.git ~/github/claude-sessions
+~/github/claude-sessions/install.sh
 ```
 
-`install.sh` symlinks each `skills/<name>/` into `~/.claude/skills/` and each
-executable inside it into `~/.local/bin/`. Re-run it after `git pull` if a new
-skill was added; edits to existing files apply immediately (they're links).
+This links the command into `~/.local/bin`. Later, `git pull` is enough to update it.
 
-Requires: git, bash, python3.
+Requires: bash, python3.
 
-## Skills
+## Usage
 
-| Skill | Command | What it does |
-|---|---|---|
-| `claude-sessions` | `claude-sessions search\|list\|show\|move` | Find past sessions by keyword and move them to another folder so `claude --resume` sees them. |
+```bash
+claude-sessions search aap migration     # sessions whose messages contain all the words
+claude-sessions list [FOLDER] [--all]    # sessions of a folder (default: current), or all
+claude-sessions show f551 [--full]       # details, messages, and the exact resume command
+claude-sessions move f551 ~/some/folder  # move a session; --copy keeps the original, --dry-run previews
+```
 
-## Adding a skill
-
-Create `skills/<name>/SKILL.md` (frontmatter `name` + `description`), put any
-script next to it with `chmod +x`, run `./install.sh`, commit.
+Session IDs can be shortened to a unique prefix.
+Close a session in Claude Code before moving it.

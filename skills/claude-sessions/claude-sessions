@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""claude-sessions - find Claude Code sessions and move them between folders.
+
+Claude Code stores each session under ~/.claude/projects/<encoded-folder>/,
+where <encoded-folder> is the folder it was started in with every
+non-alphanumeric character replaced by '-'. `claude --resume` only shows
+sessions belonging to the folder you are in, so a session started elsewhere
+is "invisible" until you cd there or move it.
+
+Usage:
+  claude-sessions list [FOLDER] [--all]      list sessions (default: current folder)
+  claude-sessions search KEYWORD [...]       search all sessions' user messages
+  claude-sessions show SESSION_ID            details + your messages in a session
+  claude-sessions move SESSION_ID FOLDER     move a session so it resumes from FOLDER
+        [--copy]      keep the original too (copy instead of move)
+        [--dry-run]   show what would happen, change nothing
+
+SESSION_ID may be a unique prefix (e.g. f5511941).
+Close the session in Claude Code before moving it.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from datetime import datetime
+
+PROJECTS = os.path.expanduser("~/.claude/projects")
+
+
+def encode(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(os.path.expanduser(path)))
+
+
+def all_sessions():
+    """Yield (project_dir_name, session_id, jsonl_path)."""
+    if not os.path.isdir(PROJECTS):
+        return
+    for proj in sorted(os.listdir(PROJECTS)):
+        pdir = os.path.join(PROJECTS, proj)
+        if not os.path.isdir(pdir):
+            continue
+        for f in os.listdir(pdir):
+            if f.endswith(".jsonl"):
+                yield proj, f[:-6], os.path.join(pdir, f)
+
+
+def user_text(rec):
+    if rec.get("type") != "user" or rec.get("isSidechain"):
+        return None
+    c = rec.get("message", {}).get("content")
+    if isinstance(c, list):
+        c = " ".join(x.get("text", "") for x in c
+                     if isinstance(x, dict) and x.get("type") == "text")
+    if not c or not isinstance(c, str):
+        return None
+    if c.lstrip().startswith(("<command-", "<local-command", "<system-reminder")):
+        return None
+    # strip IDE context tags so the real prompt is visible
+    c = re.sub(r"<(ide_[a-z_]+|system-reminder)>.*?</\1>", "", c, flags=re.S).strip()
+    return c or None
+
+
+def info(path):
+    d = {"cwd": None, "first": None, "last": None, "msgs": [], "summary": None,
+         "start": None, "end": None}
+    with open(path, errors="replace") as fh:
+        for line in fh:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("type") == "summary" and r.get("summary"):
+                d["summary"] = r["summary"]
+            if r.get("cwd") and not d["cwd"]:
+                d["cwd"] = r["cwd"]
+            ts = r.get("timestamp")
+            if ts:
+                d["start"] = d["start"] or ts
+                d["end"] = ts
+            t = user_text(r)
+            if t:
+                d["msgs"].append((ts, t))
+    d["mtime"] = datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%d %H:%M")
+    return d
+
+
+def short(s, n=90):
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def print_session(sid, path, d, extra=""):
+    print(f"{sid}  {d['mtime']}  {len(d['msgs']):>3} msgs  {d['cwd'] or '?'}")
+    title = d["summary"] or (d["msgs"][0][1] if d["msgs"] else "(no messages)")
+    print(f"    {short(title)}")
+    if extra:
+        print(f"    {extra}")
+
+
+def folder_of(proj, cwd=None):
+    """Folder a project dir belongs to (where `claude --resume` will list it)."""
+    if cwd and encode(cwd) == proj:
+        return cwd
+    def walk(base, rest):                     # match real dir names, which may contain '-'
+        if not rest:
+            return base
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return None
+        for e in entries:
+            enc = re.sub(r"[^A-Za-z0-9]", "-", e)
+            full = os.path.join(base, e)
+            if os.path.isdir(full) and (rest == enc or rest.startswith(enc + "-")):
+                found = walk(full, rest[len(enc) + 1:])
+                if found:
+                    return found
+        return None
+    return walk("/", proj[1:]) or f"<folder encoded as {proj}>"
+
+
+def resolve(prefix):
+    hits = [s for s in all_sessions() if s[1].startswith(prefix)]
+    if not hits:
+        sys.exit(f"No session matches '{prefix}'.")
+    if len(hits) > 1:
+        print(f"'{prefix}' matches several sessions:", file=sys.stderr)
+        for p, sid, _ in hits:
+            print(f"  {sid}  ({p})", file=sys.stderr)
+        sys.exit(1)
+    return hits[0]
+
+
+def cmd_list(a):
+    want = None if a.all else encode(a.folder or os.getcwd())
+    rows = []
+    for proj, sid, path in all_sessions():
+        if want and proj != want:
+            continue
+        rows.append((os.path.getmtime(path), sid, path))
+    if not rows:
+        print("No sessions found" + ("" if a.all else f" for {a.folder or os.getcwd()}")
+              + ". Try --all.")
+        return
+    for _, sid, path in sorted(rows, reverse=True):
+        print_session(sid, path, info(path))
+
+
+def cmd_search(a):
+    words = [w.lower() for w in a.keywords]
+    found = []
+    for proj, sid, path in all_sessions():
+        d = info(path)
+        texts = [t for _, t in d["msgs"]] + ([d["summary"]] if d["summary"] else [])
+        blob = "\n".join(texts).lower()
+        if all(w in blob for w in words):
+            hit = next((t for t in texts if any(w in t.lower() for w in words)), "")
+            found.append((os.path.getmtime(path), sid, path, d, hit))
+    if not found:
+        print("No matches.")
+        return
+    for _, sid, path, d, hit in sorted(found, key=lambda x: x[0], reverse=True):
+        print_session(sid, path, d, extra=f"match: {short(hit)}")
+
+
+def cmd_show(a):
+    proj, sid, path = resolve(a.session)
+    d = info(path)
+    home = folder_of(proj, d["cwd"])
+    print(f"Session : {sid}")
+    print(f"Started : {d['cwd']}")
+    print(f"Stored  : {path}")
+    print(f"Active  : {d['start']}  ->  {d['end']}")
+    if d["summary"]:
+        print(f"Summary : {d['summary']}")
+    print(f"Resume  : cd {home} && claude --resume {sid}\n")
+    msgs = d["msgs"]
+    if not a.full and len(msgs) > 10:
+        msgs = msgs[:5] + [(None, f"… {len(msgs) - 10} more (use --full) …")] + msgs[-5:]
+    for ts, t in msgs:
+        print(f"  [{(ts or '')[:16]}] {short(t, 150)}")
+
+
+def cmd_move(a):
+    proj, sid, src = resolve(a.session)
+    target = os.path.abspath(os.path.expanduser(a.folder))
+    if not os.path.isdir(target):
+        sys.exit(f"Target folder does not exist: {target}")
+    dst_dir = os.path.join(PROJECTS, encode(target))
+    if os.path.join(PROJECTS, proj) == dst_dir:
+        sys.exit("Session already belongs to that folder.")
+    dst = os.path.join(dst_dir, sid + ".jsonl")
+    if os.path.exists(dst):
+        sys.exit(f"Destination already has this session: {dst}")
+    old_cwd = info(src)["cwd"]
+    side_src = src[:-6]                       # companion dir: subagents/, tool-results/
+    side_dst = os.path.join(dst_dir, sid)
+    verb = "Copy" if a.copy else "Move"
+
+    print(f"{verb} session {sid}")
+    print(f"  from : {os.path.dirname(src)}  (cwd {old_cwd})")
+    print(f"  to   : {dst_dir}  (cwd {target})")
+    if os.path.isdir(side_src):
+        print(f"  plus : {sid}/ (subagents, tool results)")
+    if a.dry_run:
+        print("Dry run - nothing changed.")
+        return
+
+    os.makedirs(dst_dir, exist_ok=True)
+    tmp = dst + ".tmp"
+    changed = 0
+    with open(src, errors="surrogateescape") as fi, open(tmp, "w", errors="surrogateescape") as fo:
+        for line in fi:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                fo.write(line)
+                continue
+            if old_cwd and r.get("cwd") == old_cwd:
+                r["cwd"] = target
+                changed += 1
+                fo.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+            else:
+                fo.write(line)
+    shutil.copystat(src, tmp)
+    os.replace(tmp, dst)
+    if os.path.isdir(side_src):
+        shutil.copytree(side_src, side_dst, dirs_exist_ok=True)
+    if not a.copy:
+        os.remove(src)
+        if os.path.isdir(side_src):
+            shutil.rmtree(side_src)
+    print(f"Done ({changed} records re-pointed to the new folder).")
+    print(f"Resume with:  cd {target} && claude --resume {sid}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("list", help="list sessions for a folder")
+    s.add_argument("folder", nargs="?")
+    s.add_argument("--all", action="store_true", help="all folders")
+    s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("search", help="search your messages across all sessions")
+    s.add_argument("keywords", nargs="+")
+    s.set_defaults(fn=cmd_search)
+    s = sub.add_parser("show", help="show a session")
+    s.add_argument("session")
+    s.add_argument("--full", action="store_true", help="print every message")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("move", help="move a session to another folder")
+    s.add_argument("session")
+    s.add_argument("folder")
+    s.add_argument("--copy", action="store_true")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(fn=cmd_move)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
